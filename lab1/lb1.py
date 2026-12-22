@@ -1,17 +1,6 @@
-"""Лабораторная работа №1. Модульное тестирование.
-
-Все функции реализованы как статические методы одного класса Tasks.
-Каждый метод принимает входные данные, возвращает результат и
-обрабатывает некорректные значения и граничные случаи.
-"""
-
-
 class Tasks:
-    """Статический класс с реализацией восьми функций варианта."""
-
     @staticmethod
     def sort_array(arr):
-        """Сортирует список целых чисел по возрастанию (пузырьковая сортировка)."""
         if not isinstance(arr, list):
             raise TypeError("Ожидается список целых чисел")
         for value in arr:
@@ -26,7 +15,6 @@ class Tasks:
 
     @staticmethod
     def is_palindrome(string):
-        """Проверяет строку на палиндром (регистр и пробелы не важны)."""
         if not isinstance(string, str):
             raise TypeError("Ожидается строка")
         normalized = "".join(string.lower().split())
@@ -36,7 +24,6 @@ class Tasks:
 
     @staticmethod
     def factorial(n):
-        """Возвращает факториал неотрицательного целого числа n."""
         if isinstance(n, bool) or not isinstance(n, int):
             raise TypeError("Аргумент должен быть целым числом")
         if n < 0:
@@ -48,7 +35,6 @@ class Tasks:
 
     @staticmethod
     def fibonacci(n):
-        """Возвращает число Фибоначчи на позиции n (нумерация с единицы: F(1)=0)."""
         if isinstance(n, bool) or not isinstance(n, int):
             raise TypeError("Номер позиции должен быть целым числом")
         if n <= 0:
@@ -64,7 +50,6 @@ class Tasks:
 
     @staticmethod
     def find_substring(string, substring):
-        """Возвращает позиции всех вхождений подстроки (включая пересечения)."""
         if not isinstance(string, str) or not isinstance(substring, str):
             raise TypeError("Оба аргумента должны быть строками")
         if substring == "":
@@ -81,7 +66,6 @@ class Tasks:
 
     @staticmethod
     def is_prime(n):
-        """Проверяет, является ли целое число n простым."""
         if isinstance(n, bool) or not isinstance(n, int):
             raise TypeError("Аргумент должен быть целым числом")
         if n < 2:
@@ -99,7 +83,6 @@ class Tasks:
 
     @staticmethod
     def reverse_int(x):
-        """Разворачивает цифры 32-битного числа; при переполнении вернёт 0."""
         if isinstance(x, bool) or not isinstance(x, int):
             raise TypeError("Аргумент должен быть целым числом")
         if x < -2 ** 31 or x > 2 ** 31 - 1:
@@ -117,7 +100,6 @@ class Tasks:
 
     @staticmethod
     def to_roman(n):
-        """Переводит целое число от 1 до 3999 в римскую запись."""
         if isinstance(n, bool) or not isinstance(n, int):
             raise TypeError("Аргумент должен быть целым числом")
         if n < 1 or n > 3999:
