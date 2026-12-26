@@ -1,4 +1,0 @@
-cd C:\Users\Savin\Desktop\hello
-git add minesweeper_bot.py
-git commit -m "Добавил бота для сапёра"
-git push origin main:master
