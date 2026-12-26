@@ -1,0 +1,2241 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+
+public enum RoomStatus { Available, Occupied, Cleaning, Maintenance, Reserved }
+public enum RoomType { Standard, Deluxe, Suite, Presidential }
+public enum BookingStatus { Pending, Confirmed, CheckedIn, Completed, Cancelled }
+public enum BedType { Single, Double, Twin, Queen, King }
+
+public class DateRange
+{
+    public DateTime CheckInDate { get; }
+    public DateTime CheckOutDate { get; }
+
+    public DateRange(DateTime checkInDate, DateTime checkOutDate)
+    {
+        if (checkOutDate <= checkInDate)
+            throw new ArgumentException("Дата выезда должна быть позже даты заезда.");
+        CheckInDate = checkInDate;
+        CheckOutDate = checkOutDate;
+    }
+
+    public int Nights => (int)(CheckOutDate.Date - CheckInDate.Date).TotalDays;
+    public bool IsValid => CheckOutDate > CheckInDate;
+
+    public bool Overlaps(DateRange other)
+    {
+        if (other == null) return false;
+        return CheckInDate < other.CheckOutDate && other.CheckInDate < CheckOutDate;
+    }
+
+    public override string ToString() => $"{CheckInDate:dd.MM.yyyy} — {CheckOutDate:dd.MM.yyyy}";
+}
+
+public class InvalidCouponException : Exception
+{
+    public string CouponCode { get; }
+    public InvalidCouponException(string message, string couponCode) : base(message) => CouponCode = couponCode;
+}
+
+public class InsufficientPaymentException : Exception
+{
+    public decimal Required { get; }
+    public decimal Provided { get; }
+    public InsufficientPaymentException(string message, decimal required, decimal provided) : base(message)
+    {
+        Required = required;
+        Provided = provided;
+    }
+}
+
+// ===== Тема 2. Вспомогательные классы для требований =====
+public class RoomRequirements
+{
+    public int MinOccupancy { get; set; }
+    public decimal MaxPrice { get; set; }
+    public bool NeedsBalcony { get; set; }
+    public bool NeedsKitchen { get; set; }
+    public int MinSecurityLevel { get; set; }
+
+    public RoomRequirements(int minOccupancy = 1, decimal maxPrice = decimal.MaxValue,
+                            bool needsBalcony = false, bool needsKitchen = false)
+    {
+        MinOccupancy = minOccupancy;
+        MaxPrice = maxPrice;
+        NeedsBalcony = needsBalcony;
+        NeedsKitchen = needsKitchen;
+    }
+}
+
+public class AccessibilityRequirements
+{
+    public bool NeedsWheelchairAccess { get; set; }
+    public bool NeedsVisualAids { get; set; }
+    public bool NeedsHearingAids { get; set; }
+}
+
+// ===== Room: базовая иерархия (переделана под 4.2.1) =====
+public class Room
+{
+    public static TimeSpan CHECK_IN_TIME = new TimeSpan(14, 0, 0);
+    public static TimeSpan CHECK_OUT_TIME = new TimeSpan(12, 0, 0);
+    private static int roomCounter = 0;
+
+    protected string roomId;
+    protected int roomNumber;
+    protected int floor;
+    protected decimal basePrice;
+    protected RoomFeatures features;
+
+    private RoomStatus status;
+    private RoomType type;
+
+    public class RoomFeatures
+    {
+        public bool HasBalcony { get; set; }
+        public bool HasSeaView { get; set; }
+        public bool HasKitchen { get; set; }
+        public List<string> Amenities { get; set; } = new List<string>();
+
+        public string GetFeaturesList()
+        {
+            var parts = new List<string>();
+            if (HasBalcony) parts.Add("балкон");
+            if (HasSeaView) parts.Add("вид на море");
+            if (HasKitchen) parts.Add("кухня");
+            parts.AddRange(Amenities);
+            return parts.Count == 0 ? "нет удобств" : string.Join(", ", parts);
+        }
+    }
+
+    // Защищённый конструктор по заданию 4.2.1
+    protected Room(int number, int floor, decimal basePrice)
+    {
+        if (floor < 1 || floor > Hotel.MAX_FLOORS)
+            throw new ArgumentException($"Этаж должен быть в диапазоне 1–{Hotel.MAX_FLOORS}.");
+        if (basePrice < 0)
+            throw new ArgumentException("Цена не может быть отрицательной.");
+        this.roomNumber = number;
+        this.floor = floor;
+        this.basePrice = basePrice;
+        this.type = RoomType.Standard;
+        this.status = RoomStatus.Available;
+        this.features = new RoomFeatures();
+        this.roomId = $"R-{++roomCounter:D4}";
+    }
+
+    // Совместимость со старым кодом (тема 1)
+    public Room(int number, int floor, RoomType type) : this(number, floor, GetDefaultPrice(type))
+    {
+        this.type = type;
+    }
+
+    public Room(int number, int floor, RoomType type, decimal basePrice) : this(number, floor, basePrice)
+    {
+        this.type = type;
+    }
+
+    public Room(int number, int floor, RoomType type, decimal basePrice, RoomFeatures features)
+        : this(number, floor, basePrice)
+    {
+        this.type = type;
+        this.features = features ?? new RoomFeatures();
+    }
+
+    private static decimal GetDefaultPrice(RoomType t) => t switch
+    {
+        RoomType.Standard => 1000m,
+        RoomType.Deluxe => 2000m,
+        RoomType.Suite => 4000m,
+        RoomType.Presidential => 8000m,
+        _ => 1000m
+    };
+
+    public string RoomId => roomId;
+    public int RoomNumber => roomNumber;
+    public int Floor => floor;
+    public RoomType Type => type;
+    public RoomStatus Status => status;
+    public bool IsAvailable => status == RoomStatus.Available;
+    public decimal BasePrice => basePrice;
+    public RoomFeatures Features => features;
+
+    public void SetType(RoomType t) => type = t;
+
+    public decimal CurrentPrice
+    {
+        get
+        {
+            decimal price = basePrice;
+            var now = DateTime.Now;
+            if (now.DayOfWeek == DayOfWeek.Saturday || now.DayOfWeek == DayOfWeek.Sunday) price *= 1.25m;
+            if (now.Month >= 6 && now.Month <= 8) price *= 1.3m;
+            return price;
+        }
+    }
+
+    public bool Book()
+    {
+        if (status != RoomStatus.Available) return false;
+        status = RoomStatus.Reserved;
+        OnRoomBooked();
+        LogRoomActivity("Book");
+        return true;
+    }
+
+    public bool CheckIn()
+    {
+        if (status != RoomStatus.Reserved) return false;
+        status = RoomStatus.Occupied;
+        OnRoomOccupied();
+        LogRoomActivity("CheckIn");
+        return true;
+    }
+
+    public bool CheckOut()
+    {
+        if (status != RoomStatus.Occupied) return false;
+        status = RoomStatus.Cleaning;
+        OnRoomVacated();
+        LogRoomActivity("CheckOut");
+        return true;
+    }
+
+    public bool StartCleaning()
+    {
+        if (status != RoomStatus.Cleaning) return false;
+        status = RoomStatus.Available;
+        return true;
+    }
+
+    // ==== Методы по 4.2.1 ====
+    public virtual decimal CalculatePrice(DateRange dates)
+    {
+        if (dates == null) throw new ArgumentNullException(nameof(dates));
+        return basePrice * dates.Nights;
+    }
+
+    public virtual List<string> GetAmenities()
+    {
+        var list = new List<string>();
+        if (features != null)
+        {
+            if (features.HasBalcony) list.Add("Balcony");
+            if (features.HasSeaView) list.Add("Sea View");
+            if (features.HasKitchen) list.Add("Kitchen");
+            list.AddRange(features.Amenities);
+        }
+        return list;
+    }
+
+    public virtual bool MeetsRequirements(RoomRequirements req)
+    {
+        if (req == null) return false;
+        if (GetMaxOccupancy() < req.MinOccupancy) return false;
+        if (basePrice > req.MaxPrice) return false;
+        if (req.NeedsBalcony && !(features != null && features.HasBalcony)) return false;
+        if (req.NeedsKitchen && !(features != null && features.HasKitchen)) return false;
+        return true;
+    }
+
+    public virtual int GetMaxOccupancy() => 2;
+
+    public virtual string GetDescription() =>
+        $"{type} №{roomNumber}, этаж {floor}";
+
+    protected void LogRoomActivity(string activity)
+    {
+        Console.WriteLine($"[{DateTime.Now:HH:mm:ss}] Номер {roomNumber}: {activity}");
+    }
+
+    // Совместимость: старый CalculatePrice(DateTime, DateTime)
+    public decimal CalculatePrice(DateTime checkIn, DateTime checkOut)
+    {
+        return CalculatePrice(new DateRange(checkIn, checkOut));
+    }
+
+    private void OnRoomBooked() => Console.WriteLine($"Room {roomNumber} booked");
+    private void OnRoomOccupied() => Console.WriteLine($"Room {roomNumber} occupied");
+    private void OnRoomVacated() => Console.WriteLine($"Room {roomNumber} vacated");
+
+    public override string ToString() => $"{type} №{roomNumber}, этаж {floor}, статус: {status}";
+
+    public override bool Equals(object obj) => obj is Room other && other.roomId == roomId;
+
+    public override int GetHashCode() => roomId.GetHashCode();
+}
+
+// ===== 4.2.1. StandardRoom =====
+public class StandardRoom : Room
+{
+    protected BedType bedType;
+    protected int maxOccupancy;
+
+    public StandardRoom(int number, int floor) : base(number, floor, 100m)
+    {
+        SetType(RoomType.Standard);
+        bedType = BedType.Double;
+        maxOccupancy = 2;
+    }
+
+    public StandardRoom(int number, int floor, BedType bed, int maxGuests) : this(number, floor)
+    {
+        bedType = bed;
+        maxOccupancy = maxGuests;
+    }
+
+    public override decimal CalculatePrice(DateRange dates) => base.CalculatePrice(dates);
+
+    public override List<string> GetAmenities()
+    {
+        var list = base.GetAmenities();
+        list.AddRange(new[] { "TV", "WiFi", "Hair Dryer" });
+        return list;
+    }
+
+    public override string GetDescription() =>
+        base.GetDescription() + $", кровать: {bedType}, вместимость: {maxOccupancy}";
+
+    public override int GetMaxOccupancy() => maxOccupancy;
+
+    public bool CanAccommodate(int guests) => guests <= maxOccupancy;
+}
+
+// ===== 4.2.1. DeluxeRoom =====
+public class DeluxeRoom : Room
+{
+    protected bool hasBalcony;
+    protected bool isHighFloor;
+
+    public DeluxeRoom(int number, int floor, bool balcony) : base(number, floor, 200m)
+    {
+        SetType(RoomType.Deluxe);
+        hasBalcony = balcony;
+        isHighFloor = floor >= 5;
+        if (features != null) features.HasBalcony = balcony;
+    }
+
+    public override decimal CalculatePrice(DateRange dates)
+    {
+        var baseTotal = base.CalculatePrice(dates);
+        return baseTotal * 1.5m + GetViewPremium() * dates.Nights;
+    }
+
+    public override List<string> GetAmenities()
+    {
+        var list = base.GetAmenities();
+        list.AddRange(new[] { "Premium Toiletries", "Bathrobe", "Slippers", "Minibar" });
+        return list;
+    }
+
+    public override string GetDescription() =>
+        base.GetDescription() + $", балкон: {(hasBalcony ? "да" : "нет")}, высокий этаж: {(isHighFloor ? "да" : "нет")}";
+
+    public decimal GetViewPremium()
+    {
+        decimal premium = 0m;
+        if (hasBalcony) premium += 50m;
+        if (isHighFloor) premium += 30m;
+        return premium;
+    }
+}
+
+// ===== 4.2.1. Suite =====
+public class Suite : Room
+{
+    protected int numberOfRooms;
+    protected double livingRoomSizeM2;
+    protected bool hasDiningArea;
+
+    public Suite(int number, int floor, int rooms) : base(number, floor, 500m)
+    {
+        SetType(RoomType.Suite);
+        numberOfRooms = rooms;
+        livingRoomSizeM2 = 0;
+        hasDiningArea = false;
+    }
+
+    public override decimal CalculatePrice(DateRange dates)
+    {
+        var baseTotal = base.CalculatePrice(dates) * 2.5m;
+        var discount = GetSuiteDiscount(dates.Nights);
+        return baseTotal - discount;
+    }
+
+    public override List<string> GetAmenities()
+    {
+        var list = base.GetAmenities();
+        list.AddRange(new[] { "Living Room", "Premium Bar", "Jacuzzi", "Butler Call" });
+        return list;
+    }
+
+    public override string GetDescription() =>
+        base.GetDescription() + $", комнат: {numberOfRooms}, гостиная: {livingRoomSizeM2} м², столовая: {(hasDiningArea ? "да" : "нет")}";
+
+    public override bool MeetsRequirements(RoomRequirements req)
+    {
+        if (!base.MeetsRequirements(req)) return false;
+        if (req.MaxPrice < 500m) return false; // премиум-проверка
+        return true;
+    }
+
+    public override int GetMaxOccupancy() => numberOfRooms * 2;
+
+    public decimal GetSuiteDiscount(int nights)
+    {
+        var gross = base.CalculatePrice(new DateRange(DateTime.Today, DateTime.Today.AddDays(nights))) * 2.5m;
+        if (nights <= 3) return 0m;
+        if (nights <= 7) return gross * 0.05m;
+        return gross * 0.10m;
+    }
+}
+
+// ===== 4.2.1. JuniorSuite =====
+public class JuniorSuite : Suite
+{
+    public JuniorSuite(int number, int floor) : base(number, floor, 2) { }
+
+    public override decimal CalculatePrice(DateRange dates)
+    {
+        return base.CalculatePrice(dates) + 50m * dates.Nights;
+    }
+
+    public override int GetMaxOccupancy() => 3;
+
+    public override string GetDescription() => base.GetDescription() + ", Junior Suite";
+}
+
+// ===== 4.2.1. ExecutiveSuite =====
+public class ExecutiveSuite : Suite
+{
+    protected bool hasOfficeArea;
+    protected int meetingRoomCapacity;
+
+    public ExecutiveSuite(int number, int floor, int meetingCapacity) : base(number, floor, 3)
+    {
+        meetingRoomCapacity = meetingCapacity;
+        hasOfficeArea = true;
+    }
+
+    public override decimal CalculatePrice(DateRange dates)
+    {
+        return base.CalculatePrice(dates) + 150m * dates.Nights; // надбавка за бизнес-оборудование
+    }
+
+    public override List<string> GetAmenities()
+    {
+        var list = base.GetAmenities();
+        list.AddRange(new[] { "Conference Phone", "Printer", "Ergonomic Desk", "High-Speed Internet" });
+        return list;
+    }
+
+    public override string GetDescription() =>
+        base.GetDescription() + $", переговорная: {meetingRoomCapacity} чел.";
+
+    public bool CanHostMeeting(int attendees) => attendees <= meetingRoomCapacity;
+}
+
+// ===== 4.2.1. PresidentialSuite =====
+public class PresidentialSuite : Suite
+{
+    protected bool hasPrivateElevator;
+    protected bool hasButlerService;
+    protected string butlerId;
+    protected int securityLevel;
+
+    public PresidentialSuite(int number, int floor) : base(number, floor, 5)
+    {
+        SetType(RoomType.Presidential);
+        hasPrivateElevator = true;
+    }
+
+    public override decimal CalculatePrice(DateRange dates)
+    {
+        return base.CalculatePrice(dates) * 3m;
+    }
+
+    public override List<string> GetAmenities()
+    {
+        var list = base.GetAmenities();
+        list.AddRange(new[] { "Private Elevator", "Butler Service", "Private Pool", "Grand Piano", "Security Team" });
+        return list;
+    }
+
+    // Невиртуальный: наследники не смогут переопределить
+    public new bool MeetsRequirements(RoomRequirements req)
+    {
+        if (!base.MeetsRequirements(req)) return false;
+        if (req.MinSecurityLevel > 0 && securityLevel < req.MinSecurityLevel) return false;
+        return true;
+    }
+
+    public void AssignButler(string id)
+    {
+        butlerId = id;
+        hasButlerService = true;
+        LogRoomActivity($"Butler assigned: {id}");
+    }
+
+    public void ActivateSecurity(int level)
+    {
+        securityLevel = level;
+        LogRoomActivity($"Security level set: {level}");
+    }
+}
+
+// ===== 4.2.1. SpecialtyRoom =====
+public class SpecialtyRoom : Room
+{
+    protected List<string> specialFeatures;
+
+    protected SpecialtyRoom(int number, int floor, decimal price) : base(number, floor, price)
+    {
+        specialFeatures = new List<string>();
+    }
+
+    public override List<string> GetAmenities()
+    {
+        var list = base.GetAmenities();
+        list.AddRange(specialFeatures);
+        return list;
+    }
+
+    public List<string> GetSpecialFeatures() => new List<string>(specialFeatures);
+}
+
+// ===== 4.2.1. AccessibleRoom =====
+public class AccessibleRoom : SpecialtyRoom
+{
+    protected bool wheelchairAccessible;
+    protected bool hasVisualAids;
+    protected bool hasHearingAids;
+
+    public AccessibleRoom(int number, int floor) : base(number, floor, 120m)
+    {
+        wheelchairAccessible = true;
+    }
+
+    public override List<string> GetAmenities()
+    {
+        var list = base.GetAmenities();
+        list.AddRange(new[] { "Grab Bars", "Roll-In Shower", "Visual Alarms", "Lowered Fixtures" });
+        return list;
+    }
+
+    public override string GetDescription() =>
+        base.GetDescription() + $", доступность: коляска={wheelchairAccessible}, визуал={hasVisualAids}, слух={hasHearingAids}";
+
+    public override bool MeetsRequirements(RoomRequirements req)
+    {
+        if (!base.MeetsRequirements(req)) return false;
+        return true;
+    }
+
+    public bool MeetsAccessibilityStandards(AccessibilityRequirements req)
+    {
+        if (req == null) return true;
+        if (req.NeedsWheelchairAccess && !wheelchairAccessible) return false;
+        if (req.NeedsVisualAids && !hasVisualAids) return false;
+        if (req.NeedsHearingAids && !hasHearingAids) return false;
+        return true;
+    }
+}
+
+// ===== 4.2.1. FamilyRoom =====
+public class FamilyRoom : SpecialtyRoom
+{
+    protected int childBeds;
+    protected bool hasPlayArea;
+    protected bool isChildProofed;
+
+    public FamilyRoom(int number, int floor, int childBeds) : base(number, floor, 180m)
+    {
+        this.childBeds = childBeds;
+        hasPlayArea = true;
+        isChildProofed = true;
+    }
+
+    public override decimal CalculatePrice(DateRange dates)
+    {
+        return base.CalculatePrice(dates) + childBeds * 30m * dates.Nights;
+    }
+
+    public override List<string> GetAmenities()
+    {
+        var list = base.GetAmenities();
+        list.AddRange(new[] { "Child Beds", "Play Area", "Baby Monitor", "Child Safety Locks" });
+        return list;
+    }
+
+    public override int GetMaxOccupancy() => 2 + childBeds;
+
+    public void AddChildBed() => childBeds++;
+
+    public bool IsSuitableForChildren(int childrenCount, List<int> ages)
+    {
+        if (childrenCount > childBeds) return false;
+        if (ages != null && ages.Any(a => a < 0)) return false;
+        return true;
+    }
+}
+
+// ===== Тема 1: Booking / Hotel / HotelService и т.д. =====
+public class Booking
+{
+    public enum BookingStatus { Pending, Confirmed, CheckedIn, Completed, Cancelled }
+
+    public class AdditionalService
+    {
+        public string ServiceName { get; set; }
+        public decimal Price { get; set; }
+        public int Quantity { get; set; }
+        public decimal Total => Price * Quantity;
+    }
+
+    private static int bookingCounter = 0;
+    public static int CANCELLATION_HOURS = 24;
+    public static string GenerateBookingId() => $"BK-{bookingCounter++}";
+
+    private string bookingId;
+    private string guestId;
+    private string roomId;
+    private DateRange dateRange;
+    private decimal totalCost;
+    private bool isPaid;
+    private List<AdditionalService> additionalServices = new List<AdditionalService>();
+    private BookingStatus _status;
+
+    public Booking(string guestId, string roomId, DateRange dateRange)
+    {
+        this.bookingId = GenerateBookingId();
+        this.guestId = guestId;
+        this.roomId = roomId;
+        this.dateRange = dateRange;
+        this._status = BookingStatus.Pending;
+    }
+
+    public string BookingId => bookingId;
+    public string GuestId => guestId;
+    public string RoomId => roomId;
+    public DateRange DateRange => dateRange;
+    public BookingStatus Status => _status;
+    public decimal TotalCost => totalCost;
+    public int DaysUntilCheckIn => (int)(dateRange.CheckInDate.Date - DateTime.Now.Date).TotalDays;
+    public bool CanBeCancelled =>
+        _status != BookingStatus.Cancelled &&
+        (dateRange.CheckInDate - DateTime.Now).TotalHours > CANCELLATION_HOURS;
+    public decimal RefundAmount => CanBeCancelled ? totalCost : 0m;
+
+    public bool Confirm()
+    {
+        if (_status != BookingStatus.Pending) return false;
+        _status = BookingStatus.Confirmed;
+        OnBookingConfirmed();
+        return true;
+    }
+
+    public bool Cancel(string reason)
+    {
+        if (!CanBeCancelled) return false;
+        _status = BookingStatus.Cancelled;
+        OnBookingCancelled(reason);
+        return true;
+    }
+
+    public bool Modify(DateRange newRange)
+    {
+        if (_status != BookingStatus.Confirmed || newRange == null) return false;
+        dateRange = newRange;
+        totalCost = CalculateCost(true);
+        return true;
+    }
+
+    public bool AddService(AdditionalService service)
+    {
+        if (service == null || service.Price < 0 || service.Quantity <= 0) return false;
+        additionalServices.Add(service);
+        return true;
+    }
+
+    public decimal CalculateCost() => 1000m * dateRange.Nights;
+
+    public decimal CalculateCost(bool includeServices)
+    {
+        decimal cost = CalculateCost();
+        if (includeServices)
+            foreach (var s in additionalServices) cost += s.Total;
+        return cost;
+    }
+
+    public decimal CalculateCost(DiscountCoupon coupon)
+    {
+        if (coupon == null) return CalculateCost();
+        var baseCost = CalculateCost();
+        return baseCost - coupon.Calculate(baseCost);
+    }
+
+    private void OnBookingConfirmed() => Console.WriteLine($"Бронирование {bookingId} подтверждено.");
+    private void OnBookingCancelled(string reason) => Console.WriteLine($"Бронирование {bookingId} отменено: {reason}");
+}
+
+public class Hotel
+{
+    public class HotelInfo
+    {
+        public string Name { get; set; }
+        public string Address { get; set; }
+        public string Phone { get; set; }
+        public string Email { get; set; }
+        public int StarRating { get; set; }
+        public string GetContactInfo() =>
+            $"{Name} ({StarRating}*), {Address}; тел.: {Phone}; email: {Email}";
+    }
+
+    public const int MAX_ROOMS = 500;
+    public const int MAX_FLOORS = 20;
+
+    private Dictionary<int, Room> _rooms = new Dictionary<int, Room>();
+    private Dictionary<int, List<Room>> _roomsByFloor = new Dictionary<int, List<Room>>();
+    private List<Booking> _bookings = new List<Booking>();
+    private HotelInfo _info;
+
+    public Hotel(HotelInfo info) => _info = info;
+
+    public int TotalRooms => _rooms.Count;
+    public int OccupiedRooms => _rooms.Values.Count(r => r.Status == RoomStatus.Occupied);
+    public double OccupancyRate => TotalRooms == 0 ? 0 : OccupiedRooms / (double)TotalRooms * 100;
+    public int AvailableRooms => _rooms.Values.Count(r => r.IsAvailable);
+
+    public Room GetRoomByNumber(int roomNumber) => _rooms.TryGetValue(roomNumber, out var r) ? r : null;
+
+    public List<Room> GetRoomsByFloor(int floor) =>
+        _roomsByFloor.TryGetValue(floor, out var list) ? new List<Room>(list) : new List<Room>();
+
+    public List<Room> GetRoomsByType(RoomType type) =>
+        _rooms.Values.Where(r => r.Type == type).ToList();
+
+    public void AddRoom(Room room)
+    {
+        if (room == null) throw new ArgumentNullException(nameof(room));
+        if (_rooms.Count >= MAX_ROOMS) throw new InvalidOperationException("Достигнут лимит номеров.");
+        if (_rooms.ContainsKey(room.RoomNumber)) throw new ArgumentException("Номер уже существует.");
+        _rooms[room.RoomNumber] = room;
+        if (!_roomsByFloor.TryGetValue(room.Floor, out var list))
+        {
+            list = new List<Room>();
+            _roomsByFloor[room.Floor] = list;
+        }
+        list.Add(room);
+    }
+
+    public List<Room> FindAvailableRooms(DateRange dates) =>
+        _rooms.Values.Where(r => r.IsAvailable).ToList();
+
+    public List<Room> FindAvailableRooms(DateRange dates, RoomType type) =>
+        _rooms.Values.Where(r => r.IsAvailable && r.Type == type).ToList();
+
+    public bool BookRoom(int roomNumber, DateRange dates, string guestId)
+    {
+        var room = GetRoomByNumber(roomNumber);
+        if (room == null || !room.Book()) return false;
+        _bookings.Add(new Booking(guestId, room.RoomId, dates));
+        return true;
+    }
+
+    public Booking GetBooking(string bookingId) => _bookings.FirstOrDefault(b => b.BookingId == bookingId);
+}
+
+public class HotelService
+{
+    public enum ServiceType { RoomService, Laundry, Spa, Restaurant, Parking, AirportTransfer, TourGuide, ConferenceRoom }
+    public enum ServiceStatus { Available, InProgress, Completed, Cancelled }
+
+    public class ServiceSchedule
+    {
+        public TimeSpan OpenTime { get; set; }
+        public TimeSpan CloseTime { get; set; }
+        public List<DayOfWeek> OperatingDays { get; set; } = new List<DayOfWeek>();
+
+        public bool IsAvailableAt(DateTime time)
+        {
+            if (!OperatingDays.Contains(time.DayOfWeek)) return false;
+            var t = time.TimeOfDay;
+            return t >= OpenTime && t < CloseTime;
+        }
+    }
+
+    public static Dictionary<ServiceType, decimal> DefaultPrices = new Dictionary<ServiceType, decimal>
+    {
+        { ServiceType.RoomService, 200m }, { ServiceType.Laundry, 150m },
+        { ServiceType.Spa, 800m }, { ServiceType.Restaurant, 500m },
+        { ServiceType.Parking, 100m }, { ServiceType.AirportTransfer, 1200m },
+        { ServiceType.TourGuide, 1500m }, { ServiceType.ConferenceRoom, 3000m }
+    };
+
+    private static int _serviceCounter = 0;
+
+    public static HotelService CreateService(ServiceType type) => new HotelService(type);
+
+    private string serviceId;
+    private string serviceName;
+    private ServiceType type;
+    private decimal basePrice;
+    private int durationMinutes;
+    private ServiceSchedule schedule;
+    private Dictionary<string, DateTime> _reservations = new Dictionary<string, DateTime>();
+
+    public HotelService(ServiceType type, ServiceSchedule schedule = null, decimal? price = null, int duration = 60, string name = null)
+    {
+        this.type = type;
+        this.serviceId = $"S-{++_serviceCounter:D4}";
+        this.serviceName = name ?? type.ToString();
+        this.basePrice = price ?? (DefaultPrices.TryGetValue(type, out var p) ? p : 100m);
+        this.durationMinutes = duration;
+        this.schedule = schedule ?? new ServiceSchedule
+        {
+            OpenTime = new TimeSpan(8, 0, 0),
+            CloseTime = new TimeSpan(22, 0, 0),
+            OperatingDays = Enum.GetValues(typeof(DayOfWeek)).Cast<DayOfWeek>().ToList()
+        };
+    }
+
+    public bool IsAvailable => schedule.IsAvailableAt(DateTime.Now);
+    public bool RequiresReservation => type == ServiceType.Spa || type == ServiceType.ConferenceRoom || type == ServiceType.TourGuide;
+
+    public decimal Price
+    {
+        get
+        {
+            var h = DateTime.Now.Hour;
+            return (h >= 22 || h < 6) ? basePrice * 1.2m : basePrice;
+        }
+    }
+
+    public bool Book(string guestId, DateTime when) => Book(guestId, when, 1);
+
+    public bool Book(string guestId, DateTime when, int quantity)
+    {
+        if (quantity <= 0) return false;
+        if (!schedule.IsAvailableAt(when)) return false;
+        _reservations[$"{guestId}-{when:yyyyMMddHHmm}"] = when;
+        return true;
+    }
+
+    public bool Book(string guestId, DateTime when, int quantity, Dictionary<string, string> options)
+        => Book(guestId, when, quantity);
+
+    public bool Cancel(string reservationId) => _reservations.Remove(reservationId);
+
+    public decimal CalculatePrice(int quantity, TimeSpan duration)
+    {
+        if (quantity <= 0) throw new ArgumentException("Количество должно быть положительным.");
+        decimal hours = (decimal)duration.TotalHours;
+        return basePrice * quantity * Math.Max(1m, hours);
+    }
+}
+
+public class Amenity
+{
+    public enum AmenityType { Pool, Gym, Spa, Restaurant, Bar, BusinessCenter, PlaygroundForKids, ConferenceHall, Library, Garden }
+
+    public class TimeRange
+    {
+        public TimeSpan Start { get; set; }
+        public TimeSpan End { get; set; }
+        public bool Contains(TimeSpan time) => time >= Start && time < End;
+    }
+
+    public class OperatingHours
+    {
+        public Dictionary<DayOfWeek, TimeRange> Schedule { get; set; } = new Dictionary<DayOfWeek, TimeRange>();
+
+        public bool IsOpenNow()
+        {
+            if (!Schedule.TryGetValue(DateTime.Now.DayOfWeek, out var tr)) return false;
+            return tr.Contains(DateTime.Now.TimeOfDay);
+        }
+
+        public TimeSpan GetRemainingTime()
+        {
+            if (!Schedule.TryGetValue(DateTime.Now.DayOfWeek, out var tr)) return TimeSpan.Zero;
+            var left = tr.End - DateTime.Now.TimeOfDay;
+            return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        }
+    }
+
+    private string amenityId;
+    private string name;
+    private AmenityType type;
+    private string location;
+    private int capacity;
+    private int currentOccupancy;
+    private Dictionary<string, string> reservations = new Dictionary<string, string>();
+    private OperatingHours operatingHours;
+
+    public Amenity(string name, AmenityType type, string location, int capacity, OperatingHours hours)
+    {
+        if (capacity <= 0) throw new ArgumentException("Вместимость должна быть положительной.");
+        this.amenityId = Guid.NewGuid().ToString("N").Substring(0, 8);
+        this.name = name;
+        this.type = type;
+        this.location = location;
+        this.capacity = capacity;
+        this.operatingHours = hours ?? new OperatingHours();
+    }
+
+    public int CurrentOccupancy
+    {
+        get => currentOccupancy;
+        set
+        {
+            if (value < 0 || value > capacity) throw new ArgumentException("Недопустимое значение занятости.");
+            currentOccupancy = value;
+        }
+    }
+
+    public bool IsAtCapacity => currentOccupancy >= capacity;
+    public int AvailableSlots => capacity - currentOccupancy;
+
+    public bool Reserve(DateTime when, string guestId, int partySize)
+    {
+        if (partySize <= 0 || partySize > AvailableSlots) return false;
+        if (!operatingHours.IsOpenNow()) return false;
+        reservations[$"{guestId}-{when:yyyyMMddHHmm}"] = guestId;
+        CurrentOccupancy += partySize;
+        if (IsAtCapacity) OnCapacityReached();
+        return true;
+    }
+
+    public bool CancelReservation(string reservationId) => reservations.Remove(reservationId);
+
+    public bool CheckIn(string guestId)
+    {
+        if (IsAtCapacity) return false;
+        CurrentOccupancy++;
+        if (IsAtCapacity) OnCapacityReached();
+        return true;
+    }
+
+    public bool CheckOut(string guestId)
+    {
+        if (currentOccupancy <= 0) return false;
+        CurrentOccupancy--;
+        return true;
+    }
+
+    private void OnCapacityReached() =>
+        Console.WriteLine($"Внимание: {name} достиг максимальной вместимости ({capacity}).");
+}
+
+public class MaintenanceRecord
+{
+    public enum MaintenanceType { Routine, Repair, Emergency, Upgrade }
+    public enum MaintenancePriority { Low, Medium, High, Critical }
+
+    public class MaintenanceDetails
+    {
+        public string Description { get; set; }
+        public List<string> TasksCompleted { get; set; } = new List<string>();
+        public decimal Cost { get; set; }
+        public string PerformedBy { get; set; }
+    }
+
+    public static Dictionary<MaintenanceType, int> StandardDurations = new Dictionary<MaintenanceType, int>
+    {
+        { MaintenanceType.Routine, 1 }, { MaintenanceType.Repair, 3 },
+        { MaintenanceType.Emergency, 1 }, { MaintenanceType.Upgrade, 7 }
+    };
+
+    public static Queue<MaintenanceRecord> GetPendingMaintenance(List<MaintenanceRecord> allRecords)
+    {
+        var queue = new Queue<MaintenanceRecord>();
+        foreach (var rec in allRecords.Where(r => !r.IsCompleted)
+                                      .OrderByDescending(r => (int)r.priority)
+                                      .ThenBy(r => r.scheduledDate))
+            queue.Enqueue(rec);
+        return queue;
+    }
+
+    private string recordId;
+    private string roomId;
+    private MaintenanceType type;
+    private MaintenancePriority priority;
+    private DateTime scheduledDate;
+    private DateTime completedDate = DateTime.MinValue;
+    private string assignedTo;
+    private List<MaintenanceDetails> _history = new List<MaintenanceDetails>();
+    private bool _isStarted;
+
+    public MaintenanceRecord(string roomId, MaintenanceType type, MaintenancePriority priority)
+    {
+        this.recordId = Guid.NewGuid().ToString("N").Substring(0, 8);
+        this.roomId = roomId;
+        this.type = type;
+        this.priority = priority;
+    }
+
+    public bool IsCompleted => completedDate != DateTime.MinValue;
+    public bool IsOverdue => !IsCompleted && DateTime.Now > scheduledDate;
+    public int DurationDays => IsCompleted
+        ? (int)(completedDate - scheduledDate).TotalDays
+        : (int)(DateTime.Now - scheduledDate).TotalDays;
+
+    public string Status =>
+        IsCompleted ? "Completed" : _isStarted ? "InProgress" : IsOverdue ? "Overdue" : "Scheduled";
+
+    public void Schedule(DateTime date, string assignedTo)
+    {
+        scheduledDate = date;
+        this.assignedTo = assignedTo;
+    }
+
+    public void Start()
+    {
+        _isStarted = true;
+        Console.WriteLine($"Работа {recordId} начата ({assignedTo}).");
+    }
+
+    public void Complete(MaintenanceDetails details)
+    {
+        if (details == null) throw new ArgumentNullException(nameof(details));
+        completedDate = DateTime.Now;
+        _history.Add(details);
+    }
+
+    public void Postpone(DateTime newDate, string reason)
+    {
+        scheduledDate = newDate;
+        _history.Add(new MaintenanceDetails { Description = $"Перенесено: {reason}" });
+    }
+
+    public MaintenanceDetails GetDetails(int index) => _history[index];
+}
+
+public static class RateCalculator
+{
+    public enum Season { OffSeason, MidSeason, HighSeason, PeakSeason }
+    public enum DayType { Weekday, Weekend, Holiday }
+
+    public class PricingRule
+    {
+        public Season Season { get; set; }
+        public DayType DayType { get; set; }
+        public decimal Multiplier { get; set; }
+        public bool IsApplicable(DateTime date) =>
+            RateCalculator.GetSeason(date) == Season &&
+            ((DayType == DayType.Weekend && RateCalculator.IsWeekend(date)) ||
+             (DayType == DayType.Holiday && RateCalculator.IsHoliday(date)) ||
+             (DayType == DayType.Weekday && !RateCalculator.IsWeekend(date) && !RateCalculator.IsHoliday(date)));
+    }
+
+    public const decimal TAX_RATE = 0.13m;
+    public const decimal WEEKEND_MULTIPLIER = 1.25m;
+    public const decimal PEAK_SEASON_MULTIPLIER = 1.5m;
+
+    public static Dictionary<Season, DateRange> SeasonDates = new Dictionary<Season, DateRange>
+    {
+        { Season.OffSeason, new DateRange(new DateTime(2025, 1, 10), new DateTime(2025, 3, 31)) },
+        { Season.MidSeason, new DateRange(new DateTime(2025, 4, 1), new DateTime(2025, 5, 31)) },
+        { Season.HighSeason, new DateRange(new DateTime(2025, 6, 1), new DateTime(2025, 8, 31)) },
+        { Season.PeakSeason, new DateRange(new DateTime(2025, 12, 20), new DateTime(2026, 1, 10)) }
+    };
+
+    public static List<DateTime> Holidays = new List<DateTime>
+    {
+        new DateTime(2025, 1, 1), new DateTime(2025, 5, 9), new DateTime(2025, 12, 25)
+    };
+
+    public static Dictionary<RoomType, decimal> BaseRates = new Dictionary<RoomType, decimal>
+    {
+        { RoomType.Standard, 1000m }, { RoomType.Deluxe, 2000m },
+        { RoomType.Suite, 4000m }, { RoomType.Presidential, 8000m }
+    };
+
+    public static decimal CalculateRate(RoomType type, DateTime date)
+    {
+        decimal baseRate = BaseRates[type];
+        return baseRate * GetSeasonMultiplier(date) * GetDayTypeMultiplier(date);
+    }
+
+    public static decimal CalculateRate(RoomType type, DateRange range)
+    {
+        decimal total = 0m;
+        for (var d = range.CheckInDate.Date; d < range.CheckOutDate.Date; d = d.AddDays(1))
+            total += CalculateRate(type, d);
+        return total;
+    }
+
+    public static decimal CalculateRate(RoomType type, DateRange range, List<PricingRule> rules)
+    {
+        decimal total = 0m;
+        for (var d = range.CheckInDate.Date; d < range.CheckOutDate.Date; d = d.AddDays(1))
+        {
+            decimal price = BaseRates[type];
+            foreach (var rule in rules)
+                if (rule.IsApplicable(d)) price *= rule.Multiplier;
+            total += price;
+        }
+        return total;
+    }
+
+    public static decimal CalculateRate(Room room, DateRange range, Season season)
+    {
+        decimal total = 0m;
+        for (var d = range.CheckInDate.Date; d < range.CheckOutDate.Date; d = d.AddDays(1))
+        {
+            decimal m = GetSeason(d) == season ? PEAK_SEASON_MULTIPLIER : GetSeasonMultiplier(d);
+            total += BaseRates[room.Type] * m * GetDayTypeMultiplier(d);
+        }
+        return total;
+    }
+
+    public static decimal GetSeasonMultiplier(DateTime date) => GetSeason(date) switch
+    {
+        Season.PeakSeason => PEAK_SEASON_MULTIPLIER,
+        Season.HighSeason => 1.3m,
+        Season.MidSeason => 1.1m,
+        _ => 1.0m
+    };
+
+    public static decimal GetDayTypeMultiplier(DateTime date)
+    {
+        if (IsHoliday(date)) return 1.4m;
+        if (IsWeekend(date)) return WEEKEND_MULTIPLIER;
+        return 1.0m;
+    }
+
+    public static decimal CalculateTax(decimal subtotal) => subtotal * TAX_RATE;
+
+    public static bool IsWeekend(DateTime date) =>
+        date.DayOfWeek == DayOfWeek.Saturday || date.DayOfWeek == DayOfWeek.Sunday;
+
+    public static bool IsHoliday(DateTime date) => Holidays.Any(h => h.Date == date.Date);
+
+    public static Season GetSeason(DateTime date)
+    {
+        foreach (var kv in SeasonDates)
+            if (date >= kv.Value.CheckInDate && date <= kv.Value.CheckOutDate) return kv.Key;
+        return Season.OffSeason;
+    }
+
+    public static decimal ApplyDiscount(decimal price, decimal percentage) =>
+        price - price * (percentage / 100m);
+
+    public static decimal ApplyDiscount(decimal price, DiscountCoupon coupon) =>
+        coupon == null ? price : price - coupon.Calculate(price);
+
+    public static decimal ApplyDiscount(Invoice invoice, DiscountCoupon coupon) =>
+        invoice == null || coupon == null ? 0m : invoice.Subtotal - coupon.Calculate(invoice);
+}
+
+public class DiscountCoupon
+{
+    public enum DiscountType { Percentage, FixedAmount, FreeNights, FreeUpgrade }
+
+    public static DiscountCoupon CreatePercentageCoupon(decimal percent) =>
+        new DiscountCoupon(Guid.NewGuid().ToString("N").Substring(0, 8), DiscountType.Percentage, percent,
+            DateTime.Now, DateTime.Now.AddMonths(1), 1);
+
+    public static DiscountCoupon CreateFixedAmountCoupon(decimal amount) =>
+        new DiscountCoupon(Guid.NewGuid().ToString("N").Substring(0, 8), DiscountType.FixedAmount, amount,
+            DateTime.Now, DateTime.Now.AddMonths(1), 1);
+
+    private string couponCode;
+    private DiscountType type;
+    private decimal value;
+    private DateTime validFrom;
+    private DateTime validTo;
+    private int minNights;
+    private int timesUsed;
+    private bool _isInvalidated;
+    private int maxUses = 100;
+
+    public DiscountCoupon(string code, DiscountType type, decimal value,
+                          DateTime validFrom, DateTime validTo, int minNights)
+    {
+        this.couponCode = code;
+        this.type = type;
+        this.value = value;
+        this.validFrom = validFrom;
+        this.validTo = validTo;
+        this.minNights = minNights;
+    }
+
+    public string CouponCode => couponCode;
+    public int TimesUsed => timesUsed;
+
+    public int MaxUses
+    {
+        get => maxUses;
+        set
+        {
+            if (value < timesUsed) throw new ArgumentException("MaxUses не может быть меньше TimesUsed.");
+            maxUses = value;
+        }
+    }
+
+    public bool IsValid =>
+        !_isInvalidated && DateTime.Now >= validFrom && DateTime.Now <= validTo && timesUsed < maxUses;
+
+    public decimal Calculate(decimal price)
+    {
+        if (!IsValid) return 0m;
+        return type switch
+        {
+            DiscountType.Percentage => price * (value / 100m),
+            DiscountType.FixedAmount => Math.Min(value, price),
+            _ => 0m
+        };
+    }
+
+    public decimal Calculate(Booking booking)
+    {
+        if (!IsValid || booking == null) return 0m;
+        var nights = (booking.CanBeCancelled ? 1 : 0);
+        if (type == DiscountType.FreeNights && value >= 1)
+            return 1000m;
+        return Calculate(1000m * Math.Max(1, nights));
+    }
+
+    public decimal Calculate(Invoice invoice)
+    {
+        if (!IsValid || invoice == null) return 0m;
+        return Calculate(invoice.Subtotal);
+    }
+
+    public bool CanBeAppliedTo(Booking booking) =>
+        IsValid && booking != null && (booking.DaysUntilCheckIn >= 0);
+
+    public bool Apply()
+    {
+        if (!IsValid) throw new InvalidCouponException("Купон недействителен.", couponCode);
+        timesUsed++;
+        return true;
+    }
+
+    public void Invalidate() => _isInvalidated = true;
+
+    public static DiscountCoupon operator +(DiscountCoupon a, DiscountCoupon b)
+    {
+        if (a == null || b == null) throw new ArgumentNullException();
+        if (a.type != b.type) throw new InvalidOperationException("Комбинировать можно только купоны одного типа.");
+        return new DiscountCoupon($"COMBO-{a.couponCode}-{b.couponCode}", a.type, a.value + b.value,
+            DateTime.Now, DateTime.Now.AddMonths(1), Math.Min(a.minNights, b.minNights));
+    }
+
+    public static bool operator ==(DiscountCoupon a, DiscountCoupon b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is null || b is null) return false;
+        return a.couponCode == b.couponCode;
+    }
+
+    public static bool operator !=(DiscountCoupon a, DiscountCoupon b) => !(a == b);
+
+    public override bool Equals(object obj) => obj is DiscountCoupon c && c.couponCode == couponCode;
+    public override int GetHashCode() => couponCode.GetHashCode();
+    public override string ToString() => $"Купон {couponCode} ({type}, {value})";
+}
+
+// ===== Invoice: агрегирует Payment (из 4.2.3), вложенный DTO убран =====
+public class Invoice
+{
+    public enum InvoiceFormat { Text, HTML, CSV }
+    public enum InvoiceStatus { Draft, Pending, Paid, Overdue, Cancelled }
+
+    public class InvoiceItem
+    {
+        public string Description { get; set; }
+        public decimal UnitPrice { get; set; }
+        public int Quantity { get; set; }
+        public decimal Total => UnitPrice * Quantity;
+        public override string ToString() => $"{Description}: {UnitPrice} x {Quantity} = {Total}";
+    }
+
+    private string invoiceId;
+    private string bookingId;
+    private List<InvoiceItem> _roomCharges = new List<InvoiceItem>();
+    private List<InvoiceItem> _serviceCharges = new List<InvoiceItem>();
+    private List<Payment> _payments = new List<Payment>();   // Payment из 4.2.3
+    private decimal _discount;
+    private InvoiceStatus _status = InvoiceStatus.Draft;
+
+    public Invoice(string bookingId)
+    {
+        this.invoiceId = $"INV-{Guid.NewGuid().ToString("N").Substring(0, 8)}";
+        this.bookingId = bookingId;
+    }
+
+    public string InvoiceId => invoiceId;
+
+    public decimal Subtotal =>
+        _roomCharges.Sum(i => i.Total) + _serviceCharges.Sum(i => i.Total);
+
+    public decimal Tax => RateCalculator.CalculateTax(Subtotal);
+
+    public decimal Discount
+    {
+        get => _discount;
+        set
+        {
+            if (value < 0) throw new ArgumentException("Скидка не может быть отрицательной.");
+            _discount = value;
+        }
+    }
+
+    public decimal Total => Subtotal + Tax - Discount;
+    public decimal AmountPaid => _payments.Sum(p => p.Amount);
+    public decimal Balance => Total - AmountPaid;
+    public bool IsPaid => Balance <= 0;
+
+    public void AddCharge(string description, decimal amount) => AddCharge(description, amount, 1);
+
+    public void AddCharge(string description, decimal unitPrice, int quantity)
+    {
+        if (unitPrice < 0 || quantity <= 0) throw new ArgumentException("Некорректные параметры позиции.");
+        AddCharge(new InvoiceItem { Description = description, UnitPrice = unitPrice, Quantity = quantity });
+    }
+
+    public void AddCharge(InvoiceItem item)
+    {
+        if (item == null) throw new ArgumentNullException(nameof(item));
+        _serviceCharges.Add(item);
+    }
+
+    public void AddRoomCharge(DateRange dates, Room room, decimal rate)
+    {
+        if (room == null || dates == null) throw new ArgumentNullException();
+        _roomCharges.Add(new InvoiceItem
+        {
+            Description = $"Проживание {room.RoomNumber} ({dates})",
+            UnitPrice = rate,
+            Quantity = dates.Nights
+        });
+    }
+
+    public void AddServiceCharge(HotelService service, int quantity)
+    {
+        if (service == null || quantity <= 0) throw new ArgumentException();
+        _serviceCharges.Add(new InvoiceItem
+        {
+            Description = service.GetType().Name,
+            UnitPrice = service.Price,
+            Quantity = quantity
+        });
+    }
+
+    public List<InvoiceItem> GetChargesByCategory(string category) =>
+        category == "room" ? new List<InvoiceItem>(_roomCharges) : new List<InvoiceItem>(_serviceCharges);
+
+    public InvoiceItem GetItemByIndex(int index) =>
+        _serviceCharges.Concat(_roomCharges).ElementAt(index);
+
+    public void ApplyDiscount(DiscountCoupon coupon)
+    {
+        if (coupon == null) throw new ArgumentNullException(nameof(coupon));
+        Discount = coupon.Calculate(this);
+    }
+
+    // Принимаем уже проведённый платёж (Authorize/Capture сделаны снаружи)
+    public bool AddPayment(Payment payment)
+    {
+        if (payment == null) return false;
+        if (payment.Status != Payment.PaymentStatus.Captured && payment.Status != Payment.PaymentStatus.Authorized)
+            return false;
+        _payments.Add(payment);
+        OnPaymentReceived(payment.Amount);
+        if (IsPaid) OnInvoicePaid();
+        return true;
+    }
+
+    public string GenerateInvoiceText()
+    {
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"Счёт {invoiceId} по брони {bookingId}");
+        foreach (var i in _roomCharges) sb.AppendLine("  " + i);
+        foreach (var i in _serviceCharges) sb.AppendLine("  " + i);
+        sb.AppendLine($"Подытог: {Subtotal}; налог: {Tax}; скидка: {Discount}; итого: {Total}");
+        return sb.ToString();
+    }
+
+    public string ExportTo(InvoiceFormat format) => format switch
+    {
+        InvoiceFormat.Text => GenerateInvoiceText(),
+        InvoiceFormat.HTML => $"<pre>{GenerateInvoiceText()}</pre>",
+        InvoiceFormat.CSV => $"Invoice,{invoiceId},Total,{Total}",
+        _ => GenerateInvoiceText()
+    };
+
+    public bool ExportToEmail(string email)
+    {
+        if (string.IsNullOrWhiteSpace(email)) return false;
+        Console.WriteLine($"Счёт {invoiceId} отправлен на {email}.");
+        return true;
+    }
+
+    private void OnInvoicePaid() => Console.WriteLine($"Счёт {invoiceId} полностью оплачен.");
+    private void OnPaymentReceived(decimal amount) => Console.WriteLine($"Получен платёж {amount} по счёту {invoiceId}.");
+}
+
+// ============================================================
+// Задание 4.2.2 — Иерархия гостей
+// ============================================================
+public class Guest
+{
+    protected string guestId;
+    protected string name;
+    protected string email;
+    protected string phone;
+    protected DateTime registrationDate;
+    protected int loyaltyPoints;
+
+    private static int guestCounter = 0;
+
+    protected Guest(string name, string email)
+    {
+        this.guestId = $"G-{++guestCounter:D4}";
+        this.name = name;
+        this.email = email;
+        this.registrationDate = DateTime.Now;
+    }
+
+    public string GuestId => guestId;
+    public string Name => name;
+    public string Email => email;
+    public string Phone => phone;
+    public int LoyaltyPoints => loyaltyPoints;
+    public DateTime RegistrationDate => registrationDate;
+
+    public virtual decimal CalculateDiscount(decimal basePrice) => 0m;
+
+    public virtual List<string> GetBenefits() => new List<string>();
+
+    public virtual int GetPriorityLevel() => 1;
+
+    public virtual bool CanUpgrade() => false;
+
+    public virtual string GetWelcomeMessage() => "Welcome, " + name;
+
+    protected void UpdateLoyaltyPoints(decimal spent)
+    {
+        var earned = (int)(spent / 10m);
+        if (earned > 0) loyaltyPoints += earned;
+    }
+
+    protected void RecordStay(Booking booking)
+    {
+        Console.WriteLine($"[Stay] {name} ({guestId}) — бронь {booking?.BookingId ?? "—"}");
+    }
+}
+
+public class IndividualGuest : Guest
+{
+    protected Dictionary<string, string> preferences = new Dictionary<string, string>();
+    protected List<string> allergies = new List<string>();
+    protected List<string> specialRequests = new List<string>();
+
+    public IndividualGuest(string name, string email) : base(name, email) { }
+
+    public override decimal CalculateDiscount(decimal basePrice) => basePrice * 0.05m;
+
+    public override List<string> GetBenefits()
+    {
+        var list = base.GetBenefits();
+        list.AddRange(new[] { "Late Checkout Request", "Room Preferences" });
+        return list;
+    }
+
+    public void SavePreferences(Dictionary<string, string> prefs)
+    {
+        if (prefs == null) return;
+        preferences = new Dictionary<string, string>(prefs);
+    }
+
+    public RoomType GetPreferredRoomType()
+    {
+        if (preferences.TryGetValue("RoomType", out var v) && Enum.TryParse<RoomType>(v, out var t))
+            return t;
+        return RoomType.Standard;
+    }
+}
+
+public class RegularGuest : IndividualGuest
+{
+    protected int visitCount;
+
+    public RegularGuest(string name, string email) : base(name, email) { }
+
+    public override decimal CalculateDiscount(decimal basePrice)
+    {
+        var baseDisc = base.CalculateDiscount(basePrice);
+        var bonus = basePrice * 0.01m * (visitCount / 5);
+        return baseDisc + bonus;
+    }
+
+    public override string GetWelcomeMessage()
+        => base.GetWelcomeMessage() + " Good to have you back!";
+
+    public void RecordVisit()
+    {
+        visitCount++;
+        UpdateLoyaltyPoints(0);
+    }
+}
+
+public class VIPGuest : IndividualGuest
+{
+    public enum MembershipTier { Gold, Platinum, Diamond }
+
+    protected MembershipTier membershipTier;
+    protected DateTime memberSince;
+    protected decimal totalSpent;
+
+    public VIPGuest(string name, string email, MembershipTier tier) : base(name, email)
+    {
+        membershipTier = tier;
+        memberSince = DateTime.Now;
+    }
+
+    public override decimal CalculateDiscount(decimal basePrice)
+    {
+        var baseDisc = base.CalculateDiscount(basePrice);
+        decimal tierBonus = membershipTier switch
+        {
+            MembershipTier.Gold => basePrice * 0.05m,
+            MembershipTier.Platinum => basePrice * 0.10m,
+            MembershipTier.Diamond => basePrice * 0.15m,
+            _ => 0m
+        };
+        return baseDisc + tierBonus;
+    }
+
+    public override int GetPriorityLevel() => 3;
+    public override bool CanUpgrade() => true;
+
+    public override List<string> GetBenefits()
+    {
+        var list = base.GetBenefits();
+        list.AddRange(new[] { "Priority Check-In", "Room Upgrade on Availability" });
+        return list;
+    }
+
+    public decimal GetLoyaltyBonus() => membershipTier switch
+    {
+        MembershipTier.Gold => 0.03m,
+        MembershipTier.Platinum => 0.05m,
+        MembershipTier.Diamond => 0.08m,
+        _ => 0m
+    };
+
+    public virtual List<string> GetComplimentaryServices() => new List<string> { "Welcome Drink" };
+}
+
+public class GoldMember : VIPGuest
+{
+    public GoldMember(string name, string email) : base(name, email, MembershipTier.Gold) { }
+
+    public override decimal CalculateDiscount(decimal basePrice) => basePrice * 0.15m;
+
+    public override List<string> GetComplimentaryServices()
+    {
+        var list = base.GetComplimentaryServices();
+        list.AddRange(new[] { "Free WiFi", "Free Breakfast" });
+        return list;
+    }
+
+    public override string GetWelcomeMessage()
+        => base.GetWelcomeMessage() + " Gold Member benefits await you!";
+}
+
+public class PlatinumMember : VIPGuest
+{
+    protected string personalConcierge;
+    protected List<int> preferredRoomNumbers = new List<int>();
+
+    public PlatinumMember(string name, string email, string conciergeId)
+        : base(name, email, MembershipTier.Platinum)
+    {
+        personalConcierge = conciergeId;
+    }
+
+    public override decimal CalculateDiscount(decimal basePrice) => basePrice * 0.25m;
+
+    public override List<string> GetComplimentaryServices()
+    {
+        var list = base.GetComplimentaryServices();
+        list.AddRange(new[] { "Spa Access", "Room Upgrade", "Airport Transfer" });
+        return list;
+    }
+
+    // Невиртуальный: наследники не могут переопределить
+    public new string GetWelcomeMessage()
+        => $"Welcome, {name}! Your personal concierge: {personalConcierge}";
+
+    public void AssignConcierge(string conciergeId) => personalConcierge = conciergeId;
+
+    public int RequestPreferredRoom() =>
+        preferredRoomNumbers.Count > 0 ? preferredRoomNumbers[0] : 0;
+}
+
+public class CorporateGuest : Guest
+{
+    protected string companyName;
+    protected string companyId;
+    protected string billingAddress;
+    protected string contractId;
+    protected decimal corporateDiscountRate;
+
+    public CorporateGuest(string name, string email, string companyName) : base(name, email)
+    {
+        this.companyName = companyName;
+        this.corporateDiscountRate = 0.10m;
+    }
+
+    public override decimal CalculateDiscount(decimal basePrice) => basePrice * corporateDiscountRate;
+
+    public override List<string> GetBenefits()
+    {
+        var list = base.GetBenefits();
+        list.AddRange(new[] { "Corporate Billing", "Meeting Room Access", "Express Check-In" });
+        return list;
+    }
+
+    public override int GetPriorityLevel() => 2;
+
+    public bool CanChargeToCorporateAccount() => !string.IsNullOrWhiteSpace(contractId);
+
+    public Invoice GenerateCorporateInvoice()
+    {
+        var inv = new Invoice(contractId ?? "CORP");
+        inv.AddCharge($"Corporate charge for {companyName}", 0m);
+        return inv;
+    }
+
+    public void UpdateCompanyInfo(string name, string address)
+    {
+        companyName = name;
+        billingAddress = address;
+    }
+}
+
+public class BusinessTraveler : CorporateGuest
+{
+    protected string frequentFlyerNumber;
+    protected string preferredAirline;
+
+    public BusinessTraveler(string name, string email, string company) : base(name, email, company) { }
+
+    public override List<string> GetBenefits()
+    {
+        var list = base.GetBenefits();
+        list.AddRange(new[] { "Late Checkout", "Express Check-In", "Business Center Access" });
+        return list;
+    }
+
+    public void RequestAirportTransfer() => Console.WriteLine($"Airport transfer requested for {name}.");
+
+    public bool BookConferenceRoom(DateTime when, int hours) => hours > 0;
+}
+
+public class ConferenceAttendee : CorporateGuest
+{
+    protected string conferenceName;
+    protected string attendeeType;
+    protected string badgeNumber;
+
+    public ConferenceAttendee(string name, string email, string company, string conferenceName)
+        : base(name, email, company)
+    {
+        this.conferenceName = conferenceName;
+    }
+
+    public override decimal CalculateDiscount(decimal basePrice)
+    {
+        var d = base.CalculateDiscount(basePrice);
+        return d + basePrice * 0.05m;
+    }
+
+    public override List<string> GetBenefits()
+    {
+        var list = base.GetBenefits();
+        list.AddRange(new[] { "Conference Room Access", "Group Dining Discount" });
+        return list;
+    }
+
+    public void RegisterForConference(string conferenceId)
+        => badgeNumber = $"{conferenceId}-{guestId}";
+}
+
+public class GroupGuest : Guest
+{
+    protected string groupName;
+    protected int numberOfMembers;
+    protected string groupLeaderEmail;
+    protected List<string> memberIds = new List<string>();
+
+    public GroupGuest(string groupName, string leaderEmail, int members)
+        : base(groupName, leaderEmail)
+    {
+        this.groupName = groupName;
+        this.groupLeaderEmail = leaderEmail;
+        this.numberOfMembers = members;
+    }
+
+    public override decimal CalculateDiscount(decimal basePrice)
+    {
+        if (numberOfMembers >= 30) return basePrice * 0.20m;
+        if (numberOfMembers >= 20) return basePrice * 0.15m;
+        if (numberOfMembers >= 10) return basePrice * 0.10m;
+        return 0m;
+    }
+
+    public override int GetPriorityLevel() => 2;
+
+    public override List<string> GetBenefits()
+    {
+        var list = base.GetBenefits();
+        list.AddRange(new[] { "Group Dining", "Dedicated Coordinator" });
+        return list;
+    }
+
+    public void AddMember(string memberId) => memberIds.Add(memberId);
+
+    public void RemoveMember(string memberId) => memberIds.Remove(memberId);
+
+    public virtual decimal CalculateGroupRate(int rooms)
+    {
+        decimal baseRate = 1000m * rooms;
+        return baseRate - CalculateDiscount(baseRate);
+    }
+
+    public virtual List<int> AllocateRooms(int count) => new List<int>();
+}
+
+public class TourGroup : GroupGuest
+{
+    protected string tourOperator;
+    protected List<string> itinerary = new List<string>();
+    protected string guideId;
+
+    public TourGroup(string name, string operatorName, int members)
+        : base(name, operatorName + "@tour.com", members)
+    {
+        tourOperator = operatorName;
+    }
+
+    public override decimal CalculateGroupRate(int rooms)
+    {
+        var baseRate = base.CalculateGroupRate(rooms);
+        return baseRate * 0.95m;
+    }
+
+    public override List<string> GetBenefits()
+    {
+        var list = base.GetBenefits();
+        list.AddRange(new[] { "Tour Guide Service", "Group Transportation" });
+        return list;
+    }
+
+    public void ScheduleGroupActivity(string activityName, DateTime when)
+        => itinerary.Add($"{when:dd.MM.yyyy HH:mm} — {activityName}");
+
+    public void AssignGuide(string guideId) => this.guideId = guideId;
+}
+
+public class WeddingParty : GroupGuest
+{
+    protected DateTime weddingDate;
+    protected string coupleNames;
+    protected string ceremonyLocation;
+
+    public WeddingParty(string coupleName, string email, int guests, DateTime weddingDate)
+        : base(coupleName, email, guests)
+    {
+        this.coupleNames = coupleName;
+        this.weddingDate = weddingDate;
+    }
+
+    public override List<string> GetBenefits()
+    {
+        var list = base.GetBenefits();
+        list.AddRange(new[] { "Bridal Suite", "Wedding Cake", "Floral Decoration", "Photographer Coordination" });
+        return list;
+    }
+
+    public bool BookWeddingVenue(DateTime date) => date >= DateTime.Today;
+
+    public bool ReserveBridalSuite() => true;
+}
+
+public class SportsTeam : GroupGuest
+{
+    protected string sport;
+    protected string teamName;
+    protected string coachName;
+
+    public SportsTeam(string teamName, string email, int members)
+        : base(teamName, email, members)
+    {
+        this.teamName = teamName;
+    }
+
+    public override List<string> GetBenefits()
+    {
+        var list = base.GetBenefits();
+        list.AddRange(new[] { "Early Breakfast", "Luggage Storage", "Equipment Room" });
+        return list;
+    }
+
+    public override decimal CalculateGroupRate(int rooms)
+    {
+        var baseRate = base.CalculateGroupRate(rooms);
+        return baseRate * 0.93m;
+    }
+}
+
+// ============================================================
+// Задание 4.2.3 — Иерархия платежей
+// ============================================================
+public class Payment
+{
+    public enum PaymentStatus { Pending, Authorized, Captured, Failed, Refunded }
+
+    protected string paymentId;
+    protected decimal amount;
+    protected DateTime timestamp;
+    protected PaymentStatus status;
+
+    private static int paymentCounter = 0;
+
+    protected Payment(decimal amount)
+    {
+        if (amount < 0) throw new ArgumentException("Сумма платежа не может быть отрицательной.");
+        this.paymentId = $"P-{++paymentCounter:D4}";
+        this.amount = amount;
+        this.timestamp = DateTime.Now;
+        this.status = PaymentStatus.Pending;
+    }
+
+    public string PaymentId => paymentId;
+    public decimal Amount => amount;
+    public DateTime Timestamp => timestamp;
+    public PaymentStatus Status => status;
+
+    // Заменяет старое поле Method из Invoice.Payment
+    public string Method => GetType().Name;
+
+    public virtual bool Authorize(decimal amt)
+    {
+        if (amt <= 0) return false;
+        if (!CheckFraud()) return false;
+        status = PaymentStatus.Authorized;
+        LogTransaction($"Authorized {amt}");
+        return true;
+    }
+
+    public virtual bool Capture()
+    {
+        if (status != PaymentStatus.Authorized) return false;
+        status = PaymentStatus.Captured;
+        LogTransaction("Captured");
+        return true;
+    }
+
+    public virtual bool Refund(decimal amt)
+    {
+        if (status != PaymentStatus.Captured) return false;
+        if (amt <= 0 || amt > amount) return false;
+        status = PaymentStatus.Refunded;
+        LogTransaction($"Refunded {amt}");
+        return true;
+    }
+
+    public virtual bool Validate() => amount > 0;
+
+    public virtual decimal CalculateFee() => 0m;
+
+    protected void LogTransaction(string details)
+        => Console.WriteLine($"[{paymentId}] {amount}: {details}");
+
+    protected virtual bool CheckFraud() => true;
+}
+
+public class CardPayment : Payment
+{
+    protected string maskedCardNumber;
+    protected string cardHolderName;
+    protected DateTime expiryDate;
+    private string _encryptedCVV;
+
+    public CardPayment(decimal amount, string cardNumber) : base(amount)
+    {
+        SaveCardDetails(cardNumber ?? "", cardHolderName ?? "", expiryDate == default ? DateTime.Now.AddYears(1) : expiryDate, "");
+        maskedCardNumber = GetMaskedCardNumber();
+    }
+
+    public override bool Authorize(decimal amt)
+    {
+        if (!CheckFraud()) return false;
+        if (!VerifyCard()) return false;
+        return base.Authorize(amt);
+    }
+
+    public override bool Validate()
+        => base.Validate() && !string.IsNullOrWhiteSpace(maskedCardNumber) && expiryDate > DateTime.Now;
+
+    public override decimal CalculateFee() => base.CalculateFee() + amount * 0.015m;
+
+    protected bool VerifyCard()
+        => !string.IsNullOrWhiteSpace(maskedCardNumber) && expiryDate > DateTime.Now;
+
+    public string GetMaskedCardNumber()
+    {
+        var digits = new string(maskedCardNumber?.Where(char.IsDigit).ToArray() ?? Array.Empty<char>());
+        if (digits.Length < 4) return "**** **** **** ****";
+        return "**** **** **** " + digits.Substring(digits.Length - 4);
+    }
+
+    public void SaveCardDetails(string number, string holder, DateTime expiry, string cvv)
+    {
+        var digits = new string((number ?? "").Where(char.IsDigit).ToArray());
+        maskedCardNumber = digits.Length >= 4
+            ? "**** **** **** " + digits.Substring(digits.Length - 4)
+            : "**** **** **** ****";
+        cardHolderName = holder;
+        expiryDate = expiry;
+        _encryptedCVV = cvv;
+    }
+}
+
+public class CreditCard : CardPayment
+{
+    protected decimal creditLimit;
+    protected decimal availableCredit;
+    protected string cardIssuer;
+
+    public CreditCard(decimal amount, string cardNumber, decimal limit) : base(amount, cardNumber)
+    {
+        creditLimit = limit;
+        availableCredit = limit;
+    }
+
+    public override bool Authorize(decimal amt)
+    {
+        if (!CheckCreditLimit(amt)) return false;
+        var ok = base.Authorize(amt);
+        if (ok) availableCredit -= amt;
+        return ok;
+    }
+
+    public override decimal CalculateFee() => base.CalculateFee() + amount * 0.005m;
+
+    public bool CheckCreditLimit(decimal amt) => amt <= availableCredit;
+
+    public void RequestCreditLimitIncrease() => Console.WriteLine($"Credit limit increase requested for {paymentId}.");
+}
+
+public class DebitCard : CardPayment
+{
+    protected string bankAccountNumber;
+    protected decimal availableBalance;
+
+    public DebitCard(decimal amount, string cardNumber, string accountNumber) : base(amount, cardNumber)
+    {
+        bankAccountNumber = accountNumber;
+        availableBalance = amount * 2m;
+    }
+
+    public override bool Authorize(decimal amt)
+    {
+        if (!CheckBalance(amt)) return false;
+        var ok = base.Authorize(amt);
+        if (ok) availableBalance -= amt;
+        return ok;
+    }
+
+    public override decimal CalculateFee() => base.CalculateFee() + amount * 0.005m;
+
+    public bool CheckBalance(decimal amt) => amt <= availableBalance;
+}
+
+public class DigitalWallet : Payment
+{
+    protected string walletProvider;
+    protected string walletId;
+    protected string email;
+
+    public DigitalWallet(decimal amount, string provider, string walletId) : base(amount)
+    {
+        walletProvider = provider;
+        this.walletId = walletId;
+        email = walletId;
+    }
+
+    public override bool Authorize(decimal amt)
+    {
+        if (!ConnectToProvider()) return false;
+        return base.Authorize(amt);
+    }
+
+    public override bool Validate()
+        => base.Validate() && !string.IsNullOrWhiteSpace(email) && email.Contains("@") && !string.IsNullOrWhiteSpace(walletId);
+
+    public virtual string GeneratePaymentToken()
+        => $"{walletId}-{timestamp:yyyyMMddHHmmss}";
+
+    public bool ConnectToProvider()
+    {
+        Console.WriteLine($"[{walletProvider}] Connecting to provider...");
+        return true;
+    }
+}
+
+public class YandexPay : DigitalWallet
+{
+    protected string yandexEmail;
+    protected bool isBusinessAccount;
+
+    public YandexPay(decimal amount, string email) : base(amount, "YandexPay", email)
+    {
+        yandexEmail = email;
+    }
+
+    public override bool Authorize(decimal amt)
+    {
+        if (!VerifyYandexPayAccount()) return false;
+        return base.Authorize(amt);
+    }
+
+    public override decimal CalculateFee() => base.CalculateFee() + amount * 0.012m;
+
+    public bool VerifyYandexPayAccount() => !string.IsNullOrWhiteSpace(yandexEmail);
+}
+
+public class ApplePay : DigitalWallet
+{
+    protected string deviceId;
+    protected string tokenizedCard;
+
+    public ApplePay(decimal amount, string deviceId) : base(amount, "Apple Pay", deviceId)
+    {
+        this.deviceId = deviceId;
+        tokenizedCard = $"tok-{deviceId}";
+    }
+
+    public override bool Authorize(decimal amt)
+    {
+        if (string.IsNullOrWhiteSpace(tokenizedCard)) return false;
+        return base.Authorize(amt);
+    }
+
+    public override bool Validate()
+        => base.Validate() && !string.IsNullOrWhiteSpace(deviceId);
+
+    // Невиртуальный: наследники не могут переопределить
+    public new string GeneratePaymentToken()
+        => $"bio-{tokenizedCard}-{DateTime.Now.Ticks}";
+}
+
+public class BankTransfer : Payment
+{
+    protected string bankName;
+    protected string accountNumber;
+    protected string routingNumber;
+
+    public BankTransfer(decimal amount, string bankName, string accountNumber) : base(amount)
+    {
+        this.bankName = bankName;
+        this.accountNumber = accountNumber;
+    }
+
+    public override bool Authorize(decimal amt)
+    {
+        Console.WriteLine("Initiating bank verification");
+        return base.Authorize(amt);
+    }
+
+    public override bool Capture()
+    {
+        Console.WriteLine("Processing bank transfer, may take " + GetProcessingDays() + " days");
+        return base.Capture();
+    }
+
+    public virtual int GetProcessingDays() => 2;
+
+    public virtual bool RequiresManualApproval() => false;
+}
+
+public class WireTransfer : BankTransfer
+{
+    protected string swiftCode;
+    protected List<string> intermediaryBanks = new List<string>();
+
+    public WireTransfer(decimal amount, string bankName, string account, string swift)
+        : base(amount, bankName, account)
+    {
+        swiftCode = swift;
+    }
+
+    public override int GetProcessingDays() => 4;
+
+    public override decimal CalculateFee() => base.CalculateFee() + 25m + amount * 0.005m;
+
+    public override bool RequiresManualApproval() => true;
+
+    public void AddIntermediaryBank(string bankCode) => intermediaryBanks.Add(bankCode);
+}
+
+public class Cash : Payment
+{
+    protected string currency;
+    protected Dictionary<int, int> denominationBreakdown = new Dictionary<int, int>();
+
+    public Cash(decimal amount, string currency) : base(amount)
+    {
+        this.currency = currency;
+    }
+
+    public override bool Authorize(decimal amt)
+    {
+        Console.WriteLine("Cash payment received");
+        return base.Authorize(amt);
+    }
+
+    public override bool Validate() => base.Validate() && !string.IsNullOrWhiteSpace(currency);
+
+    public override decimal CalculateFee() => 0m;
+
+    public void RecordDenominations(Dictionary<int, int> bills)
+    {
+        if (bills == null) return;
+        denominationBreakdown = new Dictionary<int, int>(bills);
+    }
+
+    public decimal GetChangeRequired(decimal tendered) => Math.Max(0m, tendered - amount);
+}
+
+public class ForeignCurrency : Cash
+{
+    protected decimal exchangeRate;
+    protected string homeCurrency;
+
+    public ForeignCurrency(decimal amount, string currency, string homeCurrency, decimal rate)
+        : base(amount, currency)
+    {
+        this.homeCurrency = homeCurrency;
+        exchangeRate = rate;
+    }
+
+    public override bool Authorize(decimal amt)
+        => base.Authorize(ConvertToHomeCurrency());
+
+    public override decimal CalculateFee() => base.CalculateFee() + amount * 0.02m;
+
+    public decimal ConvertToHomeCurrency() => amount * exchangeRate;
+
+    public void UpdateExchangeRate(decimal newRate) => exchangeRate = newRate;
+}
+
+// ============================================================
+// Демонстрация
+// ============================================================
+public class Program
+{
+    public static void Main()
+    {
+        Console.WriteLine("===== 4.2.1 Иерархия номеров =====");
+        Room[] allRooms = new Room[]
+        {
+            new StandardRoom(101, 1, BedType.Queen, 2),
+            new DeluxeRoom(201, 2, true),
+            new JuniorSuite(301, 3),
+            new ExecutiveSuite(401, 4, 8),
+            new PresidentialSuite(501, 5),
+            new AccessibleRoom(102, 1),
+            new FamilyRoom(103, 1, 2)
+        };
+        DateRange dates = new DateRange(DateTime.Today, DateTime.Today.AddDays(3));
+        foreach (var room in allRooms)
+        {
+            Console.WriteLine(room.GetDescription());
+            Console.WriteLine("Price: " + room.CalculatePrice(dates));
+            Console.WriteLine("Amenities: " + string.Join(", ", room.GetAmenities()));
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("--- Цепочка вызовов через 3 уровня: ExecutiveSuite ---");
+        var exec = new ExecutiveSuite(402, 4, 10);
+        Console.WriteLine("ExecutiveSuite total: " + exec.CalculatePrice(dates));
+
+        Console.WriteLine();
+        Console.WriteLine("--- PresidentialSuite.MeetsRequirements (new, не переопределяется) ---");
+        var pres = new PresidentialSuite(502, 5);
+        pres.ActivateSecurity(5);
+        var req = new RoomRequirements(2, 10000m) { MinSecurityLevel = 3 };
+        Console.WriteLine("Presidential meets req: " + pres.MeetsRequirements(req));
+
+        Console.WriteLine();
+        Console.WriteLine("===== 4.2.2 Иерархия гостей =====");
+        List<Guest> checkingInToday = new List<Guest>
+        {
+            new PlatinumMember("Alice VIP", "alice@email.com", "CONC-001"),
+            new GoldMember("Bob Gold", "bob@email.com"),
+            new BusinessTraveler("Corp Bob", "bob@company.com", "TechCorp"),
+            new TourGroup("Happy Travelers", "TourOp", 25),
+            new WeddingParty("Smith & Jones", "wedding@email.com", 50, DateTime.Today.AddDays(30)),
+            new RegularGuest("Charlie", "charlie@email.com")
+        };
+        foreach (var guest in checkingInToday)
+        {
+            Console.WriteLine(guest.GetWelcomeMessage());
+            Console.WriteLine("Discount: " + guest.CalculateDiscount(1000m));
+            Console.WriteLine("Priority: " + guest.GetPriorityLevel());
+            Console.WriteLine("Benefits: " + string.Join(", ", guest.GetBenefits()));
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("--- Цепочка через 4 уровня: GoldMember ---");
+        var gold = new GoldMember("Chain Gold", "chain@email.com");
+        Console.WriteLine("GoldMember final discount: " + gold.CalculateDiscount(1000m));
+
+        Console.WriteLine();
+        Console.WriteLine("===== 4.2.3 Иерархия платежей =====");
+        Payment[] payments = new Payment[]
+        {
+            new CreditCard(500m, "1234-5678-9012-3456", 10000m),
+            new DebitCard(300m, "9876-5432-1098-7654", "ACC-001"),
+            new YandexPay(200m, "user@email.com"),
+            new ApplePay(150m, "DEVICE-001"),
+            new WireTransfer(5000m, "MainBank", "ACC-123", "SWIFT-XYZ"),
+            new ForeignCurrency(1000m, "EUR", "USD", 1.1m),
+            new Cash(50m, "USD")
+        };
+        foreach (var payment in payments)
+        {
+            if (payment.Validate() && payment.Authorize(payment.Amount))
+            {
+                payment.Capture();
+                Console.WriteLine("Fee: " + payment.CalculateFee());
+            }
+        }
+
+        Console.WriteLine();
+        Console.WriteLine("--- Цепочка через 3 уровня: CreditCard ---");
+        var cc = new CreditCard(700m, "1111-2222-3333-4444", 5000m);
+        Console.WriteLine("CreditCard final authorize result: " + cc.Authorize(cc.Amount));
+
+        Console.WriteLine();
+        Console.WriteLine("===== Invoice + Payment (интеграция) =====");
+        var invoice = new Invoice("BK-DEMO");
+        invoice.AddRoomCharge(dates, allRooms[0], allRooms[0].CalculatePrice(dates));
+        Console.WriteLine(invoice.GenerateInvoiceText());
+
+        var pay = new CreditCard(invoice.Total, "9999-8888-7777-6666", 100000m);
+        if (pay.Validate() && pay.Authorize(pay.Amount) && pay.Capture())
+        {
+            if (invoice.AddPayment(pay))
+                Console.WriteLine($"Payment accepted. Method: {pay.Method}, Paid: {invoice.IsPaid}, Balance: {invoice.Balance}");
+        }
+    }
+}
